@@ -65,12 +65,12 @@ _RESPONSE = {
 
 
 class _FakeAdapter:
-    """Threaded HTTP server that tracks concurrent connections."""
+    """Threaded HTTP server that tracks concurrent in-flight requests."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.open = 0
-        self.max_open = 0
+        self.in_flight = 0
+        self.max_in_flight = 0
         self.requests = 0
         self.last_headers = None
         self.arrivals = []  # (monotonic time, request body) per request
@@ -81,38 +81,33 @@ class _FakeAdapter:
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def setup(self):
-                super().setup()
-                with adapter.lock:
-                    adapter.open += 1
-                    adapter.max_open = max(adapter.max_open, adapter.open)
-
-            def finish(self):
-                try:
-                    super().finish()
-                finally:
-                    with adapter.lock:
-                        adapter.open -= 1
-
             def log_message(self, *args):
                 pass
 
             def do_PUT(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 with adapter.lock:
+                    adapter.in_flight += 1
+                    adapter.max_in_flight = max(
+                        adapter.max_in_flight, adapter.in_flight
+                    )
                     adapter.requests += 1
                     adapter.last_headers = self.headers
                     adapter.arrivals.append((time.monotonic(), body))
-                if adapter.hang:
-                    time.sleep(1.0)
-                    return
-                time.sleep(adapter.delay)
-                body = json.dumps(_RESPONSE).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    if adapter.hang:
+                        time.sleep(1.0)
+                        return
+                    time.sleep(adapter.delay)
+                    body = json.dumps(_RESPONSE).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                finally:
+                    with adapter.lock:
+                        adapter.in_flight -= 1
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -153,7 +148,7 @@ class TestConnectionHandling(unittest.TestCase):
             for future in futures:
                 future.result()
         self.assertGreater(self.adapter.requests, 20)
-        self.assertEqual(self.adapter.max_open, 1)
+        self.assertEqual(self.adapter.max_in_flight, 1)
 
     def test_unresponsive_adapter_fails_fast(self):
         """Once the adapter stops answering, the rest of the poll is skipped."""
@@ -188,6 +183,19 @@ class TestConnectionHandling(unittest.TestCase):
         unit.set_mode("cool")
         self.assertNotIn("User-Agent", self.adapter.last_headers)
         self.assertIn("Accept-Encoding", self.adapter.last_headers)
+
+    def test_single_shot_sends_connection_close(self):
+        """Single-shot requests ask the adapter to close; cycles keep-alive."""
+        unit = self._make_unit()
+        unit.set_mode("cool")
+        self.assertEqual(self.adapter.last_headers.get("Connection"), "close")
+
+        unit.begin_cycle()
+        try:
+            unit.set_mode("cool")
+            self.assertNotEqual(self.adapter.last_headers.get("Connection"), "close")
+        finally:
+            unit.end_cycle()
 
     def test_requests_are_spaced(self):
         """Requests from any thread leave the adapter a minimum idle gap."""

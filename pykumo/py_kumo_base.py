@@ -352,6 +352,8 @@ class PyKumoBase:
             "Accept": "application/json, text/plain, */*",
             "Content-Type": "application/json",
         }
+        if not in_cycle:
+            headers["Connection"] = "close"
         token_param = {"m": token}
 
         for attempt in range(2):
