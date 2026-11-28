@@ -108,3 +108,4 @@ venv.bak/
 examples/local.json
 kumo_cache.json
 experiments/
+.antigravitycli/
