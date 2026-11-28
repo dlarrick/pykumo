@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pykumo"
+version = "0.5.6"
+description = "Small library for interfacing with Mitsubishi KumoCloud enabled devices"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Doug Larrick", email = "doug@parkercat.org" }
+]
+classifiers = [
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Home Automation",
+]
+dependencies = [
+  "requests",
+  "urllib3",
+]
+
+[project.urls]
+Homepage = "https://github.com/dlarrick/pykumo"
+Repository = "https://github.com/dlarrick/pykumo"
+Issues = "https://github.com/dlarrick/pykumo/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pykumo*"]
