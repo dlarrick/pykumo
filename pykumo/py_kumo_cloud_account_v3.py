@@ -20,10 +20,10 @@ from typing import Optional
 import requests
 from requests.exceptions import Timeout
 
+from .const import SOCKET_URL, V3_BASE_URL
+
 _LOGGER = logging.getLogger(__name__)
 
-V3_BASE_URL = "https://app-prod.kumocloud.com"
-SOCKET_URL = "https://socket-prod.kumocloud.com"
 V3_APP_VERSION = "3.2.4"
 V3_CLOUD_TIMEOUT = (10, 30)  # (connect, read)
 

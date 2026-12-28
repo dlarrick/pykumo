@@ -1,5 +1,20 @@
+from enum import StrEnum
+
 # How many seconds to wait before re-fetching data from a unit
 CACHE_INTERVAL_SECONDS = 20
+
+
+# Supported Mitsubishi Kumo Cloud / Comfort regional cloud backends
+class KumoRegion(StrEnum):
+    """Regional cloud backend selection."""
+
+    US = "us"
+    CANADA = "ca"
+
+
+V3_BASE_URL = "https://app-prod.kumocloud.com"
+SOCKET_URL = "https://socket-prod.kumocloud.com"
+CANADA_BASE_URL = "https://mesca-prod.kumocloud.com"
 
 # Magic related to generating the auth tokens
 W_PARAM = bytearray.fromhex(

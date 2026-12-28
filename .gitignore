@@ -107,5 +107,7 @@ venv.bak/
 # Local config
 examples/local.json
 kumo_cache.json
+kumo.cfg
+kumo.json
 experiments/
 .antigravitycli/

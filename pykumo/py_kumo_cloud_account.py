@@ -1,11 +1,14 @@
 """Class used to represent the Kumo Cloud service"""
 
+import base64
+import binascii
 import logging
 import re
-import base64
 from getpass import getpass
+from .const import KumoRegion
 from .py_kumo import PyKumo
 from .py_kumo_station import PyKumoStation
+from .py_kumo_cloud_account_canada import KumoCloudCanadaV2
 from .py_kumo_cloud_account_v3 import KumoCloudV3
 from .py_kumo_discovery import probe_candidate_ips, probe_ip
 
@@ -19,14 +22,40 @@ KUMO_UNIT_TYPE_TO_CLASS = {
     "headless": PyKumoStation,
 }
 
+SUPPORTED_REGIONS = tuple(KumoRegion)
+
+
+def _validate_region(region: KumoRegion | str) -> KumoRegion:
+    """Validate that region is one of the supported KumoRegion values."""
+    if isinstance(region, KumoRegion):
+        return region
+    if isinstance(region, str):
+        try:
+            return KumoRegion(region)
+        except ValueError:
+            pass
+    valid = ", ".join(r.value for r in SUPPORTED_REGIONS)
+    raise ValueError(
+        f"Unsupported Kumo region {region!r}; supported regions are: {valid}"
+    )
+
 
 class KumoCloudAccount:
     """API to talk to KumoCloud servers"""
 
-    def __init__(self, username, password, kumo_dict=None):
-        """Constructor from URL"""
+    def __init__(
+        self,
+        username,
+        password,
+        kumo_dict=None,
+        region: KumoRegion | str = KumoRegion.US,
+        device_token: str | None = None,
+    ):
+        """Constructor from credentials and optional cached config."""
         self._username = username
         self._password = password
+        self._region = _validate_region(region)
+        self._device_token = device_token
         self._units = {}
         self._kumo_dict = kumo_dict
         self._need_fetch = kumo_dict is None
@@ -43,15 +72,49 @@ class KumoCloudAccount:
         _LOGGER.info("Initialized with %d units from cache", len(self._units))
 
     @staticmethod
-    def Factory(username=None, password=None, kumo_dict=None):
-        """Factory that prompts for username/password if not given"""
+    def Factory(
+        username=None,
+        password=None,
+        kumo_dict=None,
+        region: KumoRegion | str = KumoRegion.US,
+        device_token: str | None = None,
+    ):
+        """Factory that prompts for credentials if not given."""
+        resolved_region = _validate_region(region)
         if kumo_dict is None:
             if username is None:
                 username = input("Kumo Cloud username: ")
             if password is None:
                 password = getpass()
+            if resolved_region == KumoRegion.CANADA and device_token is None:
+                device_token = getpass("Kumo Cloud device token (Canada): ")
 
-        return KumoCloudAccount(username, password, kumo_dict)
+        return KumoCloudAccount(
+            username,
+            password,
+            kumo_dict,
+            region=resolved_region,
+            device_token=device_token,
+        )
+
+    @staticmethod
+    def _is_valid_local_credential(unit: dict) -> bool:
+        """Return True if unit has decodable base64 password and >=9-byte hex cryptoSerial."""
+        password = unit.get("password")
+        crypto_serial = unit.get("cryptoSerial")
+        if (
+            not isinstance(password, str)
+            or not isinstance(crypto_serial, str)
+            or not password
+            or not crypto_serial
+        ):
+            return False
+        try:
+            base64.b64decode(password, validate=True)
+            crypto_bytes = bytearray.fromhex(crypto_serial)
+        except (binascii.Error, ValueError):
+            return False
+        return len(crypto_bytes) >= 9
 
     @staticmethod
     def _parse_unit(raw_unit):
@@ -78,34 +141,52 @@ class KumoCloudAccount:
             self.try_setup()
 
     def try_setup(self, candidate_ips=None, prefer_cache=False):
-        """Set up the account, prioritizing V3 API and preserving cache.
+        """Set up the account via the configured regional cloud API and preserve cache.
 
         Args:
             candidate_ips: Optional dict of {mac_address: ip_address} from
                           DHCP discovery. Used to discover device IPs.
-            prefer_cache: If True, skip Cloud fetch if a valid cache is present.
+            prefer_cache: If True, skip Cloud fetch when all cached units have
+                          valid decodable local credentials.
         """
         # 1. Extract Cache
         cached_units = self._extract_cached_units()
+        cache_is_valid = bool(cached_units) and all(
+            self._is_valid_local_credential(u) for u in cached_units.values()
+        )
 
         # 2. Cloud Fetch
-        v3_devices = {}
-        v3_error = None
-        if not (prefer_cache and cached_units) and self._username and self._password:
+        cloud_devices = {}
+        cloud_error = None
+        if not (prefer_cache and cache_is_valid) and self._username and self._password:
+            if self._region == KumoRegion.US:
+                cloud_client = KumoCloudV3(self._username, self._password)
+            elif self._region == KumoRegion.CANADA:
+                cloud_client = KumoCloudCanadaV2(
+                    self._username,
+                    self._password,
+                    device_token=self._device_token,
+                )
+            else:
+                raise ValueError(f"Unsupported Kumo region {self._region!r}")
+
             try:
-                v3 = KumoCloudV3(self._username, self._password)
-                v3_devices = v3.get_all_device_credentials()
+                cloud_devices = cloud_client.get_all_device_credentials()
             except Exception as ex:
-                v3_error = str(ex)
-                _LOGGER.warning("V3 cloud fetch failed: %s", v3_error)
+                cloud_error = str(ex)
+                _LOGGER.warning(
+                    "%s cloud fetch failed: %s",
+                    str(self._region).upper(),
+                    cloud_error,
+                )
 
         # 3. Handle Cloud Failure / Merge
         # If Cloud failed entirely or returned nothing, fall back to Cache
-        if not v3_devices and cached_units:
+        if not cloud_devices and cached_units:
             _LOGGER.info("Using %d cached units as primary source", len(cached_units))
             source_devices = cached_units
         else:
-            source_devices = v3_devices
+            source_devices = cloud_devices
             # Supplement Cloud with Cache if Cloud is incomplete
             for serial, cached_dev in cached_units.items():
                 if serial not in source_devices:
