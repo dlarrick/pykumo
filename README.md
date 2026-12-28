@@ -4,12 +4,50 @@ Python library to interact with Mitsubishi Kumo Cloud devices via their local AP
 The hard work of generating the security token was done by https://github.com/sushilks/kumojs, and that part of pykumo is based heavily on sushilks's code, translated to Python by me. pykumo has no dependency on kumojs.
 
 ## Current Status
-Mitsubishi has once again made changes that prevent us from retrieving local-control credentials from the cloud service (Comfort) in the US (see [#78](https://github.com/dlarrick/pykumo/issues/78) and [#233](https://github.com/dlarrick/hass-kumo/issues/233) / [#230](https://github.com/dlarrick/hass-kumo/issues/230)). The Canadian market seems to be still using Kumo Cloud (see [#62](https://github.com/dlarrick/pykumo/issues/62) and [#232](https://github.com/dlarrick/hass-kumo/issues/232)) and so it may be possible for Canadian users to retrieve the required information.
+Mitsubishi has once again made changes that prevent us from retrieving local-control credentials from the cloud service (Comfort) in the US (see [#78](https://github.com/dlarrick/pykumo/issues/78) and [#233](https://github.com/dlarrick/hass-kumo/issues/233) / [#230](https://github.com/dlarrick/hass-kumo/issues/230)).
+
+As of `pykumo` **1.0.0**, experimental/community-maintained support for **Canadian** accounts (`KumoRegion.CANADA`) is included, targeting Mitsubishi Electric Sales Canada's `/login/v2` endpoint (`mesca-prod.kumocloud.com`) with an app-issued `deviceToken`. See [Canadian Accounts](#canadian-accounts-community-supported--best-effort) below.
 
 What does this mean for you?
-* If it's working for you, **don't change anything** (especially not network-related) and **safeguard your `kumo_cache.py` file**
-* If you're a new user or add new indoor units to your system, you're out of luck. I recommend the [esp32 route](https://github.com/dlarrick/hass-kumo/issues/190) if you have the technical skills.
-* The official [Mitsubishi Comfort](https://www.home-assistant.io/integrations/mitsubishi_comfort/) Home Assistant integration (heavily leveraged my own work without my knowledge) seems to be leaning toward cloud control, and so may be a (less performant) alternative.
+* **Existing US users:** If it's working for you, **don't change anything** (especially not network-related) and **safeguard your cached credentials** (`kumo_cache.json` / `.storage/kumo.cache`).
+* **New US users (or newly added units):** You are out of luck for retrieving new local credentials from the US Comfort cloud. I recommend the [esp32 route](https://github.com/dlarrick/hass-kumo/issues/190) if you have the technical skills.
+* **Canadian users:** Initial local-credential retrieval works via `KumoRegion.CANADA` + a `deviceToken` captured from the Mitsubishi Comfort mobile app (only needed during initial setup). Back up your saved cache immediately once it works!
+* If you are a new user and are OK with a cloud-based integration, consider [ha_kumo_ws](https://github.com/EnumC/ha_kumo_ws).
+
+## Canadian Accounts (Community-Supported / Best-Effort)
+
+> [!WARNING]
+> **Read before relying on this:** The maintainer of `pykumo` is in the United States, does **not** have a Canadian Mitsubishi account or access to `mesca-prod.kumocloud.com`, and **cannot test, reproduce, or fix** Canadian cloud login issues. Canadian support is strictly community-maintained on a best-effort basis (see [#62](https://github.com/dlarrick/pykumo/issues/62) and [hass-kumo#232](https://github.com/dlarrick/hass-kumo/issues/232)). **If Mitsubishi Canada changes its API or this stops working for you, you get to keep both broken pieces — pull requests are welcome!**
+
+### How Canadian credential retrieval works
+Canadian Mitsubishi accounts authenticate against `https://mesca-prod.kumocloud.com/login/v2` rather than the US V3 Comfort backend. That endpoint requires an app-issued mobile `deviceToken` alongside your email and password, and returns each unit's local-control `password` and `cryptoSerial` directly in its response.
+
+Once those local credentials are retrieved and cached, **all ongoing control and polling happen 100% locally over your LAN** — neither the Canadian cloud server nor the `deviceToken` is needed again unless you lose your cache or add new indoor units.
+
+### Obtaining your `deviceToken`
+1. Install the **Mitsubishi Comfort / Kumo Cloud** app on a phone and sign in to your Canadian account.
+2. Intercept the app's HTTPS login traffic using a local proxy (such as `mitmproxy`).
+3. Locate the `POST https://mesca-prod.kumocloud.com/login/v2` request body and copy the `deviceToken` value (`pykumo` accepts the bare token value or a `deviceToken:<value>` snippet).
+
+> [!CAUTION]
+> **Never post raw HAR files, proxy captures, or `deviceToken` values in GitHub issues or pull requests.** They contain your account password, `deviceToken`, session tokens, adapter `password`s, `cryptoSerial` values, and MAC/IP addresses. Always redact those fields before sharing logs.
+
+### Using Canadian mode in Python
+```python
+import pykumo
+
+account = pykumo.KumoCloudAccount(
+    username="your@email.ca",
+    password="your-password",
+    region=pykumo.KumoRegion.CANADA,
+    device_token="your-captured-device-token",
+)
+# If any unit's IP is missing or changed, pass candidate_ips={"aa:bb:...": "192.168.1.50"}
+account.try_setup()
+# Save account.get_raw_json() immediately so future runs work 100% locally!
+```
+
+Once saved, pass `kumo_dict=<saved_json>` and call `account.try_setup(prefer_cache=True)` so the cloud server is never contacted again. **Safeguard your saved cache** — Mitsubishi Canada may eventually migrate to V3 just like the US did.
 
 ## Kumo System Components
 
@@ -66,7 +104,7 @@ If you have a cached configuration, you can provide it directly:
 ```
 account = pykumo.KumoCloudAccount.Factory(kumo_dict=my_cached_dict)
 ```
-This will set up the account using the KumoCloud V3 API for credential retrieval and local IP discovery.
+This will set up the account using the configured regional KumoCloud API (US Comfort V3 by default, or Canada `/login/v2` when `region=pykumo.KumoRegion.CANADA` is specified) for credential retrieval and local IP discovery.
 
 ```
 account.get_indoor_units()
@@ -121,6 +159,8 @@ query = '{"c":{"indoorUnit":{"status":{}}}}'.encode('utf-8')
 unit._request(query)
 ```
 This prints the primary record, the `status` object. Most of the valid queries and commands were discovered by snooping the traffic between the Kumo Cloud app and the indoor unit. A few were determined by experimentation. It's possible that additional values and controls are available beyond those already discovered, especially on indoor units newer than those owned by this author. I welcome details on these via pull requests or issues on this repo.
+
+Note on CN105 passthrough (`indoorUnit.settings.rawITPFrame`): although the adapter exposes a `rawITPFrame` field (`{"frame", "len", "id"}`), testing has shown that writing CN105 read (`0x42`) frames (such as `0x42`/`0x06` for operating state and compressor frequency or `0x42`/`0x02` for settings) does not return a `0x62` response (`frame` remains `""` and `id` remains `-1`). It does not appear to act as a general CN105 read passthrough, so true operating state and compressor frequency are not available via the WiFi adapter's local API.
 
 ## Development
 

@@ -18,8 +18,8 @@ class TestKumoCloudAccount(unittest.TestCase):
                                 "serial": "SERIAL1",
                                 "label": "Unit 1",
                                 "address": "192.168.1.10",
-                                "password": "pw1",
-                                "cryptoSerial": "cs1",
+                                "password": "cHcx",
+                                "cryptoSerial": "0123456789ABCDEF01",
                                 "mac": "mac1",
                                 "unitType": "ductless",
                             }
@@ -321,7 +321,7 @@ class TestKumoCloudAccount(unittest.TestCase):
     @patch("pykumo.py_kumo_cloud_account.KumoCloudV3")
     @patch("pykumo.py_kumo_cloud_account.probe_ip")
     def test_prefer_cache_skips_cloud(self, mock_probe_ip, mock_v3):
-        """Test that prefer_cache=True skips the V3 cloud call when cache is present."""
+        """Test that prefer_cache=True skips the V3 cloud call when cache is valid."""
         mock_probe_ip.return_value = True
 
         account = KumoCloudAccount(
@@ -332,6 +332,53 @@ class TestKumoCloudAccount(unittest.TestCase):
         self.assertTrue(success)
         mock_v3.assert_not_called()
         self.assertEqual(account.get_address("SERIAL1"), "192.168.1.10")
+
+    @patch("pykumo.py_kumo_cloud_account.KumoCloudV3")
+    @patch("pykumo.py_kumo_cloud_account.probe_ip")
+    def test_prefer_cache_with_malformed_credentials_consults_cloud(
+        self, mock_probe_ip, mock_v3
+    ):
+        """Malformed cached credentials should not skip cloud even with prefer_cache=True."""
+        mock_probe_ip.return_value = True
+        mock_v3.return_value.get_all_device_credentials.return_value = {
+            "SERIAL1": {
+                "serial": "SERIAL1",
+                "label": "Unit 1",
+                "password": "cHcx",
+                "cryptoSerial": "0123456789ABCDEF01",
+                "mac": "mac1",
+                "unitType": "ductless",
+            }
+        }
+        malformed_cache = [
+            {},
+            {},
+            {
+                "children": [
+                    {
+                        "zoneTable": {
+                            "SERIAL1": {
+                                "serial": "SERIAL1",
+                                "label": "Unit 1",
+                                "address": "192.168.1.10",
+                                "password": "not!base64",
+                                "cryptoSerial": "0102",
+                                "mac": "mac1",
+                                "unitType": "ductless",
+                            }
+                        }
+                    }
+                ]
+            },
+        ]
+
+        account = KumoCloudAccount(
+            self.username, self.password, kumo_dict=malformed_cache
+        )
+        success = account.try_setup(prefer_cache=True)
+
+        self.assertTrue(success)
+        mock_v3.return_value.get_all_device_credentials.assert_called_once()
 
     def test_factory_standalone(self):
         """Test that Factory() correctly creates an account object."""
