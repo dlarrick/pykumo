@@ -6,12 +6,12 @@ The hard work of generating the security token was done by https://github.com/su
 ## Current Status
 Mitsubishi has once again made changes that prevent us from retrieving local-control credentials from the cloud service (Comfort) in the US (see [#78](https://github.com/dlarrick/pykumo/issues/78) and [#233](https://github.com/dlarrick/hass-kumo/issues/233) / [#230](https://github.com/dlarrick/hass-kumo/issues/230)).
 
-As of `pykumo` **1.0.0**, experimental/community-maintained support for **Canadian** accounts (`KumoRegion.CANADA`) is included, targeting Mitsubishi Electric Sales Canada's `/login/v2` endpoint (`mesca-prod.kumocloud.com`) with an app-issued `deviceToken`. See [Canadian Accounts](#canadian-accounts-community-supported--best-effort) below.
+As of `pykumo` **1.1.0**, experimental/community-maintained support for **Canadian** accounts (`KumoRegion.CANADA`) targets Mitsubishi Electric Sales Canada's `/login/v2` endpoint (`mesca-prod.kumocloud.com`). By default it uses `appVersion` `2.2.0` **without** requiring a `deviceToken`; `appVersion` `2.28.5` (with or without an app-captured `deviceToken`) is also supported. See [Canadian Accounts](#canadian-accounts-community-supported--best-effort) below.
 
 What does this mean for you?
 * **Existing US users:** If it's working for you, **don't change anything** (especially not network-related) and **safeguard your cached credentials** (`kumo_cache.json` / `.storage/kumo.cache`).
 * **New US users (or newly added units):** You are out of luck for retrieving new local credentials from the US Comfort cloud. I recommend the [esp32 route](https://github.com/dlarrick/hass-kumo/issues/190) if you have the technical skills.
-* **Canadian users:** Initial local-credential retrieval works via `KumoRegion.CANADA` + a `deviceToken` captured from the Mitsubishi Comfort mobile app (only needed during initial setup). Back up your saved cache immediately once it works!
+* **Canadian users:** Initial local-credential retrieval works via `KumoRegion.CANADA` (try the default `2.2.0` mode without a `deviceToken` first; `2.28.5` with an optional mobile `deviceToken` is available as a fallback). Back up your saved cache immediately once it works!
 * If you are a new user and are OK with a cloud-based integration, consider [ha_kumo_ws](https://github.com/EnumC/ha_kumo_ws).
 
 ## Canadian Accounts (Community-Supported / Best-Effort)
@@ -20,11 +20,16 @@ What does this mean for you?
 > **Read before relying on this:** The maintainer of `pykumo` is in the United States, does **not** have a Canadian Mitsubishi account or access to `mesca-prod.kumocloud.com`, and **cannot test, reproduce, or fix** Canadian cloud login issues. Canadian support is strictly community-maintained on a best-effort basis (see [#62](https://github.com/dlarrick/pykumo/issues/62) and [hass-kumo#232](https://github.com/dlarrick/hass-kumo/issues/232)). **If Mitsubishi Canada changes its API or this stops working for you, you get to keep both broken pieces — pull requests are welcome!**
 
 ### How Canadian credential retrieval works
-Canadian Mitsubishi accounts authenticate against `https://mesca-prod.kumocloud.com/login/v2` rather than the US V3 Comfort backend. That endpoint requires an app-issued mobile `deviceToken` alongside your email and password, and returns each unit's local-control `password` and `cryptoSerial` directly in its response.
+Canadian Mitsubishi accounts authenticate against `https://mesca-prod.kumocloud.com/login/v2` rather than the US V3 Comfort backend. `/login/v2` returns each unit's local-control `password` and `cryptoSerial` directly in its response.
 
-Once those local credentials are retrieved and cached, **all ongoing control and polling happen 100% locally over your LAN** — neither the Canadian cloud server nor the `deviceToken` is needed again unless you lose your cache or add new indoor units.
+`pykumo` supports three Canadian login configurations via `CanadaAppVersion`:
+1. **`CanadaAppVersion.V2_2_0` (default when `device_token` is omitted):** Sends `appVersion: "2.2.0"` with `Content-Type: application/json` and omits `deviceToken`. Try this first — no proxy capture required.
+2. **`CanadaAppVersion.V2_28_5` without `device_token`:** Sends `appVersion: "2.28.5"` with mobile-app headers (`Content-Type: text/plain`, `Origin: file://`) and omits `deviceToken`.
+3. **`CanadaAppVersion.V2_28_5` with `device_token`:** Same as #2, plus an app-captured `deviceToken`.
 
-### Obtaining your `deviceToken`
+Once local credentials are retrieved and cached, **all ongoing control and polling happen 100% locally over your LAN** — the Canadian cloud server is not needed again unless you lose your cache or add new indoor units.
+
+### Obtaining your `deviceToken` (only if `2.2.0` fails)
 1. Install the **Mitsubishi Comfort / Kumo Cloud** app on a phone and sign in to your Canadian account.
 2. Intercept the app's HTTPS login traffic using a local proxy (such as `mitmproxy`).
 3. Locate the `POST https://mesca-prod.kumocloud.com/login/v2` request body and copy the `deviceToken` value (`pykumo` accepts the bare token value or a `deviceToken:<value>` snippet).
@@ -36,12 +41,20 @@ Once those local credentials are retrieved and cached, **all ongoing control and
 ```python
 import pykumo
 
+# Default: appVersion 2.2.0 without a deviceToken
 account = pykumo.KumoCloudAccount(
     username="your@email.ca",
     password="your-password",
     region=pykumo.KumoRegion.CANADA,
-    device_token="your-captured-device-token",
 )
+# If your account requires 2.28.5 (optionally with a captured deviceToken):
+# account = pykumo.KumoCloudAccount(
+#     username="your@email.ca",
+#     password="your-password",
+#     region=pykumo.KumoRegion.CANADA,
+#     canada_app_version=pykumo.CanadaAppVersion.V2_28_5,
+#     device_token="your-captured-device-token",  # optional
+# )
 # If any unit's IP is missing or changed, pass candidate_ips={"aa:bb:...": "192.168.1.50"}
 account.try_setup()
 # Save account.get_raw_json() immediately so future runs work 100% locally!

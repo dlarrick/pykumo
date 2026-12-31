@@ -5,10 +5,14 @@ import binascii
 import logging
 import re
 from getpass import getpass
-from .const import KumoRegion
+from .const import CanadaAppVersion, CanadaLoginError, KumoRegion
 from .py_kumo import PyKumo
 from .py_kumo_station import PyKumoStation
-from .py_kumo_cloud_account_canada import KumoCloudCanadaV2
+from .py_kumo_cloud_account_canada import (
+    KumoCloudCanadaV2,
+    _has_raw_device_token,
+    validate_canada_app_version,
+)
 from .py_kumo_cloud_account_v3 import KumoCloudV3
 from .py_kumo_discovery import probe_candidate_ips, probe_ip
 
@@ -50,17 +54,43 @@ class KumoCloudAccount:
         kumo_dict=None,
         region: KumoRegion | str = KumoRegion.US,
         device_token: str | None = None,
+        canada_app_version: CanadaAppVersion | str | None = None,
     ):
         """Constructor from credentials and optional cached config."""
         self._username = username
         self._password = password
         self._region = _validate_region(region)
         self._device_token = device_token
+        self._canada_app_version = (
+            validate_canada_app_version(canada_app_version)
+            if canada_app_version is not None
+            else None
+        )
+        if (
+            self._region == KumoRegion.CANADA
+            and self._canada_app_version == CanadaAppVersion.V2_2_0
+            and _has_raw_device_token(device_token)
+        ):
+            raise ValueError(
+                "device_token cannot be used with Canadian appVersion 2.2.0"
+            )
+        self._last_canada_error: CanadaLoginError | None = None
+        self._last_canada_status_code: int | None = None
         self._units = {}
         self._kumo_dict = kumo_dict
         self._need_fetch = kumo_dict is None
         if kumo_dict:
             self._load_from_cache()
+
+    @property
+    def last_canada_error(self) -> CanadaLoginError | None:
+        """Return categorized Canadian login failure reason from the last setup attempt."""
+        return self._last_canada_error
+
+    @property
+    def last_canada_status_code(self) -> int | None:
+        """Return HTTP status code from the last Canadian login attempt, if any."""
+        return self._last_canada_status_code
 
     def _load_from_cache(self):
         """Populate _units from existing _kumo_dict."""
@@ -78,16 +108,28 @@ class KumoCloudAccount:
         kumo_dict=None,
         region: KumoRegion | str = KumoRegion.US,
         device_token: str | None = None,
+        canada_app_version: CanadaAppVersion | str | None = None,
     ):
         """Factory that prompts for credentials if not given."""
         resolved_region = _validate_region(region)
+        resolved_app_version = (
+            validate_canada_app_version(canada_app_version)
+            if canada_app_version is not None
+            else None
+        )
         if kumo_dict is None:
             if username is None:
                 username = input("Kumo Cloud username: ")
             if password is None:
                 password = getpass()
-            if resolved_region == KumoRegion.CANADA and device_token is None:
-                device_token = getpass("Kumo Cloud device token (Canada): ")
+            if (
+                resolved_region == KumoRegion.CANADA
+                and resolved_app_version == CanadaAppVersion.V2_28_5
+                and device_token is None
+            ):
+                device_token = (
+                    getpass("Kumo Cloud device token (Canada, optional): ") or None
+                )
 
         return KumoCloudAccount(
             username,
@@ -95,6 +137,7 @@ class KumoCloudAccount:
             kumo_dict,
             region=resolved_region,
             device_token=device_token,
+            canada_app_version=resolved_app_version,
         )
 
     @staticmethod
@@ -158,6 +201,8 @@ class KumoCloudAccount:
         # 2. Cloud Fetch
         cloud_devices = {}
         cloud_error = None
+        self._last_canada_error = None
+        self._last_canada_status_code = None
         if not (prefer_cache and cache_is_valid) and self._username and self._password:
             if self._region == KumoRegion.US:
                 cloud_client = KumoCloudV3(self._username, self._password)
@@ -166,6 +211,7 @@ class KumoCloudAccount:
                     self._username,
                     self._password,
                     device_token=self._device_token,
+                    app_version=self._canada_app_version,
                 )
             else:
                 raise ValueError(f"Unsupported Kumo region {self._region!r}")
@@ -178,6 +224,11 @@ class KumoCloudAccount:
                     "%s cloud fetch failed: %s",
                     str(self._region).upper(),
                     cloud_error,
+                )
+            if self._region == KumoRegion.CANADA:
+                self._last_canada_error = getattr(cloud_client, "last_error", None)
+                self._last_canada_status_code = getattr(
+                    cloud_client, "last_status_code", None
                 )
 
         # 3. Handle Cloud Failure / Merge

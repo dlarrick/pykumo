@@ -7,9 +7,70 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
-from pykumo import KumoCloudAccount, KumoCloudCanadaV2, KumoRegion
+from pykumo import (
+    CanadaAppVersion,
+    CanadaLoginError,
+    KumoCloudAccount,
+    KumoCloudCanadaV2,
+    KumoRegion,
+)
 from pykumo.const import CANADA_BASE_URL
-from pykumo.py_kumo_cloud_account_canada import CANADA_V2_APP_VERSION
+from pykumo.py_kumo_cloud_account_canada import (
+    CANADA_V2_APP_HEADERS,
+    CANADA_V2_APP_VERSION,
+    CANADA_V2_LEGACY_HEADERS,
+)
+
+
+def _sample_v2_payload(username: str, device_field: str | None = None) -> list:
+    account_info = {"email": username}
+    if device_field is not None:
+        account_info["device"] = device_field
+    return [
+        account_info,
+        {},
+        {
+            "zoneTable": None,
+            "children": [
+                {
+                    "zoneTable": {
+                        "SER_A": {
+                            "label": "Living Room",
+                            "unitType": "ductless",
+                            "mac": "aa:bb:cc:dd:ee:01",
+                            "address": "192.168.2.10",
+                            "password": "cHcx",
+                            "cryptoSerial": "0123456789ABCDEF01",
+                            # Nested zoneTable inside a zone's telemetry must be ignored
+                            "reportedCondition": {
+                                "zoneTable": {
+                                    "BOGUS": {
+                                        "password": "cHcx",
+                                        "cryptoSerial": "0123456789ABCDEF01",
+                                    }
+                                }
+                            },
+                        },
+                        "BAD_NON_DICT": "ignore-me",
+                    },
+                    "children": [
+                        {
+                            "zoneTable": {
+                                "SER_B": {
+                                    "label": "Kumo Station",
+                                    "unitType": "headless",
+                                    "mac": "aa:bb:cc:dd:ee:02",
+                                    "address": "192.168.2.11",
+                                    "password": "cHcy",
+                                    "cryptoSerial": "FEDCBA987654321002",
+                                }
+                            }
+                        }
+                    ],
+                }
+            ],
+        },
+    ]
 
 
 class TestKumoCloudCanadaV2(unittest.TestCase):
@@ -17,6 +78,49 @@ class TestKumoCloudCanadaV2(unittest.TestCase):
         self.username = "canadian@example.ca"
         self.password = "super-secret-pass"
         self.device_token = "tok_abc123_secret_mobile_token"
+
+    def test_app_version_resolution_and_validation(self):
+        # Default without token -> 2.2.0
+        c_default = KumoCloudCanadaV2(self.username, self.password)
+        self.assertEqual(c_default.app_version, CanadaAppVersion.V2_2_0)
+
+        # Backwards-compatible default with token -> 2.28.5
+        c_compat = KumoCloudCanadaV2(
+            self.username, self.password, device_token=self.device_token
+        )
+        self.assertEqual(c_compat.app_version, CanadaAppVersion.V2_28_5)
+
+        # Explicit 2.28.5 without token is valid
+        c_28_notok = KumoCloudCanadaV2(
+            self.username,
+            self.password,
+            device_token=None,
+            app_version=CanadaAppVersion.V2_28_5,
+        )
+        self.assertEqual(c_28_notok.app_version, CanadaAppVersion.V2_28_5)
+
+        # Explicit 2.2.0 with blank/whitespace token is valid
+        c_20_blank = KumoCloudCanadaV2(
+            self.username,
+            self.password,
+            device_token="   ",
+            app_version="2.2.0",
+        )
+        self.assertEqual(c_20_blank.app_version, CanadaAppVersion.V2_2_0)
+
+        # 2.2.0 with non-empty token is rejected
+        with self.assertRaisesRegex(ValueError, "2.2.0"):
+            KumoCloudCanadaV2(
+                self.username,
+                self.password,
+                device_token=self.device_token,
+                app_version=CanadaAppVersion.V2_2_0,
+            )
+
+        # Unsupported appVersion is rejected
+        for bad_ver in ("1.0.0", "3.2.4", "", 220):
+            with self.assertRaisesRegex(ValueError, "Unsupported Canadian appVersion"):
+                KumoCloudCanadaV2(self.username, self.password, app_version=bad_ver)
 
     def test_normalize_device_token_variants(self):
         self.assertEqual(
@@ -58,54 +162,82 @@ class TestKumoCloudCanadaV2(unittest.TestCase):
             self.assertIsNone(KumoCloudCanadaV2._normalize_device_token(bad))
 
     @patch("pykumo.py_kumo_cloud_account_canada.requests.post")
+    def test_login_v2_2_0_omits_device_token_and_uses_json_headers(self, mock_post):
+        payload = _sample_v2_payload(self.username)
+        mock_post.return_value = MagicMock(
+            ok=True,
+            status_code=200,
+            text=json.dumps(payload),
+            content=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+        client = KumoCloudCanadaV2(self.username, self.password)
+        creds = client.get_all_device_credentials()
+
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.args[0], f"{CANADA_BASE_URL}/login/v2")
+        self.assertIs(mock_post.call_args.kwargs["allow_redirects"], False)
+        self.assertEqual(
+            mock_post.call_args.kwargs["headers"], CANADA_V2_LEGACY_HEADERS
+        )
+        self.assertNotIn("Origin", mock_post.call_args.kwargs["headers"])
+        self.assertNotIn("User-Agent", mock_post.call_args.kwargs["headers"])
+        sent_body = json.loads(mock_post.call_args.kwargs["data"])
+        self.assertEqual(
+            sent_body,
+            {
+                "username": self.username,
+                "password": self.password,
+                "appVersion": "2.2.0",
+            },
+        )
+        self.assertNotIn("deviceToken", sent_body)
+        self.assertIsNone(client.last_error)
+        self.assertEqual(client.last_status_code, 200)
+        self.assertEqual(set(creds.keys()), {"SER_A", "SER_B"})
+
+    @patch("pykumo.py_kumo_cloud_account_canada.requests.post")
+    def test_login_v2_28_5_without_device_token_omits_key_and_uses_app_headers(
+        self, mock_post
+    ):
+        payload = _sample_v2_payload(self.username)
+        mock_post.return_value = MagicMock(
+            ok=True,
+            status_code=200,
+            text=json.dumps(payload),
+            content=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+        client = KumoCloudCanadaV2(
+            self.username,
+            self.password,
+            device_token="   ",
+            app_version=CanadaAppVersion.V2_28_5,
+        )
+        creds = client.get_all_device_credentials()
+
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.kwargs["headers"], CANADA_V2_APP_HEADERS)
+        sent_body = json.loads(mock_post.call_args.kwargs["data"])
+        self.assertEqual(
+            sent_body,
+            {
+                "username": self.username,
+                "password": self.password,
+                "appVersion": CANADA_V2_APP_VERSION,
+            },
+        )
+        self.assertNotIn("deviceToken", sent_body)
+        self.assertIsNone(client.last_error)
+        self.assertEqual(set(creds.keys()), {"SER_A", "SER_B"})
+
+    @patch("pykumo.py_kumo_cloud_account_canada.requests.post")
     def test_login_calls_mesca_v2_directly_and_extracts_nested_zonetables(
         self, mock_post
     ):
-        payload = [
-            {"email": self.username, "device": self.device_token},
-            {},
-            {
-                "zoneTable": None,
-                "children": [
-                    {
-                        "zoneTable": {
-                            "SER_A": {
-                                "label": "Living Room",
-                                "unitType": "ductless",
-                                "mac": "aa:bb:cc:dd:ee:01",
-                                "address": "192.168.2.10",
-                                "password": "cHcx",
-                                "cryptoSerial": "0123456789ABCDEF01",
-                                # Nested zoneTable inside a zone's telemetry must be ignored
-                                "reportedCondition": {
-                                    "zoneTable": {
-                                        "BOGUS": {
-                                            "password": "cHcx",
-                                            "cryptoSerial": "0123456789ABCDEF01",
-                                        }
-                                    }
-                                },
-                            },
-                            "BAD_NON_DICT": "ignore-me",
-                        },
-                        "children": [
-                            {
-                                "zoneTable": {
-                                    "SER_B": {
-                                        "label": "Kumo Station",
-                                        "unitType": "headless",
-                                        "mac": "aa:bb:cc:dd:ee:02",
-                                        "address": "192.168.2.11",
-                                        "password": "cHcy",
-                                        "cryptoSerial": "FEDCBA987654321002",
-                                    }
-                                }
-                            }
-                        ],
-                    }
-                ],
-            },
-        ]
+        payload = _sample_v2_payload(self.username, device_field=self.device_token)
         mock_resp = MagicMock(
             ok=True,
             status_code=200,
@@ -137,9 +269,9 @@ class TestKumoCloudCanadaV2(unittest.TestCase):
                 "deviceToken": self.device_token,
             },
         )
-        self.assertEqual(
-            mock_post.call_args.kwargs["headers"]["Content-Type"], "text/plain"
-        )
+        self.assertEqual(mock_post.call_args.kwargs["headers"], CANADA_V2_APP_HEADERS)
+        self.assertIsNone(client.last_error)
+        self.assertEqual(client.last_status_code, 200)
 
         self.assertEqual(set(creds.keys()), {"SER_A", "SER_B"})
         self.assertEqual(creds["SER_A"]["label"], "Living Room")
@@ -279,33 +411,91 @@ class TestKumoCloudCanadaV2(unittest.TestCase):
         self.assertIn("SER3", creds)
 
     @patch("pykumo.py_kumo_cloud_account_canada.requests.post")
-    def test_login_missing_device_token_does_not_call_network(self, mock_post):
-        client = KumoCloudCanadaV2(self.username, self.password, device_token=None)
-        self.assertEqual(client.get_all_device_credentials(), {})
+    def test_login_malformed_device_token_fails_without_network_call(self, mock_post):
+        for bad_token in ("deviceToken", '"deviceToken": ""', 'bad"tok', "bad\ntok"):
+            client = KumoCloudCanadaV2(
+                self.username,
+                self.password,
+                device_token=bad_token,
+                app_version=CanadaAppVersion.V2_28_5,
+            )
+            self.assertEqual(client.get_all_device_credentials(), {})
+            self.assertEqual(client.last_error, CanadaLoginError.INVALID_DEVICE_TOKEN)
+            self.assertIsNone(client.last_status_code)
         mock_post.assert_not_called()
 
     @patch("pykumo.py_kumo_cloud_account_canada.requests.post")
-    def test_login_http_error_does_not_log_secrets(self, mock_post):
-        mock_post.return_value = MagicMock(
-            ok=False,
-            status_code=500,
-            text=f'{{"error":"bad","deviceToken":"{self.device_token}"}}',
-            content=b"err",
-            headers={"Content-Type": "application/json"},
-        )
+    def test_login_http_auth_errors_classify_as_invalid_auth(self, mock_post):
+        for status_code in (401, 403):
+            mock_post.return_value = MagicMock(
+                ok=False,
+                status_code=status_code,
+                text=f'{{"error":"denied","username":"{self.username}","password":"{self.password}"}}',
+                content=b"err",
+                headers={"Content-Type": "application/json"},
+            )
+            client = KumoCloudCanadaV2(self.username, self.password)
+            with self.assertLogs(
+                "pykumo.py_kumo_cloud_account_canada", level=logging.WARNING
+            ) as cm:
+                creds = client.get_all_device_credentials()
 
-        client = KumoCloudCanadaV2(
-            self.username, self.password, device_token=self.device_token
+            self.assertEqual(creds, {})
+            self.assertEqual(client.last_error, CanadaLoginError.INVALID_AUTH)
+            self.assertEqual(client.last_status_code, status_code)
+            combined_logs = "\n".join(cm.output)
+            self.assertIn("reason=invalid_auth", combined_logs)
+            self.assertIn(f"status={status_code}", combined_logs)
+            self.assertNotIn(self.password, combined_logs)
+            self.assertNotIn(self.username, combined_logs)
+
+    @patch("pykumo.py_kumo_cloud_account_canada.requests.post")
+    def test_login_http_server_rejection_does_not_log_secrets(self, mock_post):
+        for status_code in (400, 422, 500, 503):
+            mock_post.return_value = MagicMock(
+                ok=False,
+                status_code=status_code,
+                text=f'{{"error":"bad","deviceToken":"{self.device_token}"}}',
+                content=b"err",
+                headers={"Content-Type": "application/json"},
+            )
+
+            client = KumoCloudCanadaV2(
+                self.username, self.password, device_token=self.device_token
+            )
+            with self.assertLogs(
+                "pykumo.py_kumo_cloud_account_canada", level=logging.WARNING
+            ) as cm:
+                creds = client.get_all_device_credentials()
+
+            self.assertEqual(creds, {})
+            self.assertEqual(client.last_error, CanadaLoginError.SERVER_REJECTED)
+            self.assertEqual(client.last_status_code, status_code)
+            combined_logs = "\n".join(cm.output)
+            self.assertIn("reason=server_rejected", combined_logs)
+            self.assertIn(f"status={status_code}", combined_logs)
+            self.assertNotIn(self.device_token, combined_logs)
+            self.assertNotIn(self.password, combined_logs)
+
+    @patch("pykumo.py_kumo_cloud_account_canada.requests.post")
+    def test_login_redirect_classifies_as_cannot_connect(self, mock_post):
+        mock_post.return_value = MagicMock(
+            ok=True,  # requests.Response.ok is True for 3xx!
+            status_code=302,
+            text="",
+            content=b"",
+            headers={"Location": "https://other.example/login"},
         )
+        client = KumoCloudCanadaV2(self.username, self.password)
         with self.assertLogs(
             "pykumo.py_kumo_cloud_account_canada", level=logging.WARNING
         ) as cm:
             creds = client.get_all_device_credentials()
 
         self.assertEqual(creds, {})
-        combined_logs = "\n".join(cm.output)
-        self.assertNotIn(self.device_token, combined_logs)
-        self.assertNotIn(self.password, combined_logs)
+        self.assertEqual(client.last_error, CanadaLoginError.CANNOT_CONNECT)
+        self.assertEqual(client.last_status_code, 302)
+        self.assertIn("unexpected redirect", "\n".join(cm.output))
 
     @patch("pykumo.py_kumo_cloud_account_canada.requests.post")
     def test_login_parse_error_does_not_log_secrets(self, mock_post):
@@ -329,6 +519,8 @@ class TestKumoCloudCanadaV2(unittest.TestCase):
             creds = client.get_all_device_credentials()
 
         self.assertEqual(creds, {})
+        self.assertEqual(client.last_error, CanadaLoginError.INVALID_RESPONSE)
+        self.assertEqual(client.last_status_code, 200)
         combined_logs = "\n".join(cm.output)
         self.assertIn("parse error", combined_logs)
         self.assertIn("sha256=", combined_logs)
@@ -337,8 +529,11 @@ class TestKumoCloudCanadaV2(unittest.TestCase):
         self.assertNotIn("0123456789ABCDEF01", combined_logs)
 
     @patch("pykumo.py_kumo_cloud_account_canada.requests.post")
-    def test_login_handles_null_empty_and_network_exceptions(self, mock_post):
-        for body in ("null", "[]", "{}", '{"error": "invalid"}'):
+    def test_login_handles_non_container_empty_missing_creds_and_network_errors(
+        self, mock_post
+    ):
+        # Non-container JSON -> INVALID_RESPONSE
+        for body in ("null", "123", '"oops"'):
             mock_post.return_value = MagicMock(
                 ok=True,
                 status_code=200,
@@ -346,16 +541,53 @@ class TestKumoCloudCanadaV2(unittest.TestCase):
                 content=body.encode("utf-8"),
                 headers={"Content-Type": "application/json"},
             )
-            client = KumoCloudCanadaV2(
-                self.username, self.password, device_token=self.device_token
-            )
+            client = KumoCloudCanadaV2(self.username, self.password)
             self.assertEqual(client.get_all_device_credentials(), {})
+            self.assertEqual(client.last_error, CanadaLoginError.INVALID_RESPONSE)
+            self.assertEqual(client.last_status_code, 200)
 
-        mock_post.side_effect = requests.exceptions.Timeout("timed out")
-        client = KumoCloudCanadaV2(
-            self.username, self.password, device_token=self.device_token
+        # Valid JSON container with no usable devices/credentials -> NO_DEVICES
+        missing_creds_payload = json.dumps(
+            [
+                {},
+                {},
+                {
+                    "children": [
+                        {
+                            "zoneTable": {
+                                "SER_EMPTY": {
+                                    "label": "Stripped Unit",
+                                    "mac": "aa:bb:cc:dd:ee:01",
+                                }
+                            }
+                        }
+                    ]
+                },
+            ]
         )
-        self.assertEqual(client.get_all_device_credentials(), {})
+        for body in ("[]", "{}", '{"error": "invalid"}', missing_creds_payload):
+            mock_post.return_value = MagicMock(
+                ok=True,
+                status_code=200,
+                text=body,
+                content=body.encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            client = KumoCloudCanadaV2(self.username, self.password)
+            self.assertEqual(client.get_all_device_credentials(), {})
+            self.assertEqual(client.last_error, CanadaLoginError.NO_DEVICES)
+            self.assertEqual(client.last_status_code, 200)
+
+        # Network errors -> CANNOT_CONNECT
+        for err in (
+            requests.exceptions.Timeout("timed out"),
+            requests.exceptions.ConnectionError("dns failed"),
+        ):
+            mock_post.side_effect = err
+            client = KumoCloudCanadaV2(self.username, self.password)
+            self.assertEqual(client.get_all_device_credentials(), {})
+            self.assertEqual(client.last_error, CanadaLoginError.CANNOT_CONNECT)
+            self.assertIsNone(client.last_status_code)
 
 
 class TestKumoCloudAccountRegionDispatch(unittest.TestCase):
@@ -393,6 +625,19 @@ class TestKumoCloudAccountRegionDispatch(unittest.TestCase):
             ):
                 KumoCloudAccount.Factory(username="u", password="p", region=bad_region)
 
+    def test_invalid_canada_app_version_or_token_combo_raises_value_error(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported Canadian appVersion"):
+            KumoCloudAccount("u", "p", region=KumoRegion.CANADA, canada_app_version="9")
+
+        with self.assertRaisesRegex(ValueError, "2.2.0"):
+            KumoCloudAccount(
+                "u",
+                "p",
+                region=KumoRegion.CANADA,
+                canada_app_version=CanadaAppVersion.V2_2_0,
+                device_token="tok-123",
+            )
+
     @patch("pykumo.py_kumo_cloud_account.KumoCloudCanadaV2")
     @patch("pykumo.py_kumo_cloud_account.KumoCloudV3")
     @patch("pykumo.py_kumo_cloud_account.probe_ip")
@@ -410,27 +655,51 @@ class TestKumoCloudAccountRegionDispatch(unittest.TestCase):
                 "unitType": "ductless",
             }
         }
+        mock_canada.return_value.last_error = None
+        mock_canada.return_value.last_status_code = 200
         mock_probe_ip.return_value = True
 
-        # String region "ca" also accepted in __init__
+        # String region "ca" and canada_app_version also accepted in __init__
         account = KumoCloudAccount(
             "canadian@example.ca",
             "account-pw",
             region="ca",
             device_token="tok-123",
+            canada_app_version="2.28.5",
         )
         self.assertTrue(account.try_setup())
 
         mock_v3.assert_not_called()
         mock_canada.assert_called_once_with(
-            "canadian@example.ca", "account-pw", device_token="tok-123"
+            "canadian@example.ca",
+            "account-pw",
+            device_token="tok-123",
+            app_version=CanadaAppVersion.V2_28_5,
         )
+        self.assertIsNone(account.last_canada_error)
+        self.assertEqual(account.last_canada_status_code, 200)
         self.assertEqual(account.get_address("SER_CA"), "192.168.2.50")
 
         # Verify saved raw JSON does not retain account password or device_token
         raw_str = json.dumps(account.get_raw_json())
         self.assertNotIn("tok-123", raw_str)
         self.assertNotIn("account-pw", raw_str)
+
+    @patch("pykumo.py_kumo_cloud_account.KumoCloudCanadaV2")
+    def test_canada_login_failure_propagates_error_and_status(self, mock_canada):
+        mock_canada.return_value.get_all_device_credentials.return_value = {}
+        mock_canada.return_value.last_error = CanadaLoginError.SERVER_REJECTED
+        mock_canada.return_value.last_status_code = 500
+
+        account = KumoCloudAccount(
+            "canadian@example.ca",
+            "account-pw",
+            region=KumoRegion.CANADA,
+            canada_app_version=CanadaAppVersion.V2_2_0,
+        )
+        self.assertFalse(account.try_setup())
+        self.assertEqual(account.last_canada_error, CanadaLoginError.SERVER_REJECTED)
+        self.assertEqual(account.last_canada_status_code, 500)
 
     @patch("pykumo.py_kumo_cloud_account.KumoCloudCanadaV2")
     @patch("pykumo.py_kumo_cloud_account.probe_ip")
@@ -454,6 +723,8 @@ class TestKumoCloudAccountRegionDispatch(unittest.TestCase):
         mock_canada.return_value.get_all_device_credentials.side_effect = RuntimeError(
             "cloud down"
         )
+        mock_canada.return_value.last_error = None
+        mock_canada.return_value.last_status_code = None
         self.assertTrue(account.try_setup(prefer_cache=False))
         self.assertEqual(account.get_address("SER_CA"), "192.168.2.50")
 
@@ -485,14 +756,34 @@ class TestKumoCloudAccountRegionDispatch(unittest.TestCase):
 
     @patch("pykumo.py_kumo_cloud_account.getpass")
     @patch("builtins.input", return_value="ca@example.ca")
-    def test_factory_interactive_canada_prompts_for_device_token(
+    def test_factory_interactive_canada_prompts_only_for_v2_28_5(
         self, mock_input, mock_getpass
     ):
+        # Default (2.2.0): only prompts for password, not device_token
+        mock_getpass.side_effect = ["pw"]
+        account_default = KumoCloudAccount.Factory(region=KumoRegion.CANADA)
+        self.assertEqual(account_default._region, KumoRegion.CANADA)
+        self.assertIsNone(account_default._device_token)
+        self.assertEqual(mock_getpass.call_count, 1)
+
+        # Explicit 2.28.5: prompts for optional device_token
+        mock_getpass.reset_mock()
         mock_getpass.side_effect = ["pw", "tok-from-prompt"]
-        account = KumoCloudAccount.Factory(region=KumoRegion.CANADA)
-        self.assertEqual(account._region, KumoRegion.CANADA)
-        self.assertEqual(account._device_token, "tok-from-prompt")
+        account_28 = KumoCloudAccount.Factory(
+            region=KumoRegion.CANADA,
+            canada_app_version=CanadaAppVersion.V2_28_5,
+        )
+        self.assertEqual(account_28._device_token, "tok-from-prompt")
         self.assertEqual(mock_getpass.call_count, 2)
+
+        # Explicit 2.28.5 with blank device_token prompt -> None
+        mock_getpass.reset_mock()
+        mock_getpass.side_effect = ["pw", ""]
+        account_28_blank = KumoCloudAccount.Factory(
+            region=KumoRegion.CANADA,
+            canada_app_version=CanadaAppVersion.V2_28_5,
+        )
+        self.assertIsNone(account_28_blank._device_token)
 
         # Providing kumo_dict skips prompting
         mock_getpass.reset_mock()
