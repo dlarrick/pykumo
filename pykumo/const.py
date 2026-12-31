@@ -12,6 +12,24 @@ class KumoRegion(StrEnum):
     CANADA = "ca"
 
 
+class CanadaAppVersion(StrEnum):
+    """Supported appVersion request profiles for Canadian MESCA /login/v2."""
+
+    V2_2_0 = "2.2.0"
+    V2_28_5 = "2.28.5"
+
+
+class CanadaLoginError(StrEnum):
+    """Categorized failure reasons for Canadian MESCA /login/v2."""
+
+    INVALID_DEVICE_TOKEN = "invalid_device_token"
+    CANNOT_CONNECT = "cannot_connect"
+    INVALID_AUTH = "invalid_auth"
+    SERVER_REJECTED = "server_rejected"
+    INVALID_RESPONSE = "invalid_response"
+    NO_DEVICES = "no_devices"
+
+
 V3_BASE_URL = "https://app-prod.kumocloud.com"
 SOCKET_URL = "https://socket-prod.kumocloud.com"
 CANADA_BASE_URL = "https://mesca-prod.kumocloud.com"

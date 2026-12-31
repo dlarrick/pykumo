@@ -1,10 +1,14 @@
 """Canadian Kumo Cloud /login/v2 client for retrieving device credentials.
 
 Canadian Mitsubishi Comfort / Kumo Cloud accounts (MESCA) authenticate against
-https://mesca-prod.kumocloud.com using the /login/v2 endpoint and an
-app-issued mobile deviceToken. Unlike US Comfort V3, /login/v2 returns each
-unit's local-control credentials (password, cryptoSerial, mac, address, label,
-unitType) directly inside nested zoneTable objects.
+https://mesca-prod.kumocloud.com using the /login/v2 endpoint. Unlike US
+Comfort V3, /login/v2 returns each unit's local-control credentials (password,
+cryptoSerial, mac, address, label, unitType) directly inside nested zoneTable
+objects.
+
+Two request profiles are supported:
+- ``CanadaAppVersion.V2_2_0`` (legacy JSON format, no ``deviceToken``)
+- ``CanadaAppVersion.V2_28_5`` (mobile app format, optional ``deviceToken``)
 
 NOTE: Canadian support is community-maintained on a best-effort basis.
 """
@@ -18,14 +22,22 @@ import re
 
 import requests
 
-from .const import CANADA_BASE_URL
+from .const import CANADA_BASE_URL, CanadaAppVersion, CanadaLoginError
 
 _LOGGER = logging.getLogger(__name__)
 
-CANADA_V2_APP_VERSION = "2.28.5"
+CANADA_V2_LEGACY_APP_VERSION = CanadaAppVersion.V2_2_0.value
+CANADA_V2_APP_VERSION = CanadaAppVersion.V2_28_5.value
 CANADA_CLOUD_TIMEOUT = (10, 30)  # (connect, read)
 
-CANADA_V2_HEADERS = {
+SUPPORTED_CANADA_APP_VERSIONS = tuple(CanadaAppVersion)
+
+CANADA_V2_LEGACY_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Content-Type": "application/json",
+}
+
+CANADA_V2_APP_HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Content-Type": "text/plain",
     "Origin": "file://",
@@ -35,10 +47,39 @@ CANADA_V2_HEADERS = {
     ),
 }
 
+# Backwards-compatible alias for 1.0.0 callers/tests
+CANADA_V2_HEADERS = CANADA_V2_APP_HEADERS
+
 _DEVICE_TOKEN_PREFIX_RE = re.compile(r'^"?deviceToken"?\s*:\s*(.*)$')
 _DEVICE_KEY_RE = re.compile(r'"device"\s*:\s*')
 _EMAIL_VERIFIED_BOUNDARY_RE = re.compile(r',\s*"emailIsVerified"\s*:')
 _NEXT_KEY_OR_CLOSE_RE = re.compile(r',\s*"[^"\\]+"\s*:|\s*\}')
+
+
+def validate_canada_app_version(
+    app_version: CanadaAppVersion | str,
+) -> CanadaAppVersion:
+    """Validate that app_version is one of the supported CanadaAppVersion values."""
+    if isinstance(app_version, CanadaAppVersion):
+        return app_version
+    if isinstance(app_version, str):
+        try:
+            return CanadaAppVersion(app_version)
+        except ValueError:
+            pass
+    valid = ", ".join(v.value for v in SUPPORTED_CANADA_APP_VERSIONS)
+    raise ValueError(
+        f"Unsupported Canadian appVersion {app_version!r}; supported versions are: {valid}"
+    )
+
+
+def _has_raw_device_token(raw_token: object) -> bool:
+    """Return True if a non-empty device_token argument was supplied."""
+    if raw_token is None:
+        return False
+    if isinstance(raw_token, str):
+        return bool(raw_token.strip())
+    return True
 
 
 class KumoCloudCanadaV2:
@@ -49,12 +90,43 @@ class KumoCloudCanadaV2:
         username: str,
         password: str,
         device_token: str | None = None,
+        app_version: CanadaAppVersion | str | None = None,
     ) -> None:
         self._username = username
         self._password = password
-        # App-issued mobile deviceToken required by mesca-prod /login/v2; never log it.
+        # Optional app-issued mobile deviceToken for 2.28.5; never log it.
         self._device_token = device_token
+        has_token = _has_raw_device_token(device_token)
+        if app_version is None:
+            self._app_version = (
+                CanadaAppVersion.V2_28_5 if has_token else CanadaAppVersion.V2_2_0
+            )
+        else:
+            self._app_version = validate_canada_app_version(app_version)
+
+        if self._app_version == CanadaAppVersion.V2_2_0 and has_token:
+            raise ValueError(
+                "device_token cannot be used with Canadian appVersion 2.2.0"
+            )
+
         self._devices: dict = {}
+        self._last_error: CanadaLoginError | None = None
+        self._last_status_code: int | None = None
+
+    @property
+    def app_version(self) -> CanadaAppVersion:
+        """Return the resolved Canadian appVersion profile."""
+        return self._app_version
+
+    @property
+    def last_error(self) -> CanadaLoginError | None:
+        """Return the categorized failure reason from the most recent login attempt."""
+        return self._last_error
+
+    @property
+    def last_status_code(self) -> int | None:
+        """Return the HTTP status code from the most recent login attempt, if any."""
+        return self._last_status_code
 
     @staticmethod
     def _normalize_device_token(raw_token: str | None) -> str | None:
@@ -149,61 +221,141 @@ class KumoCloudCanadaV2:
     def login(self) -> bool:
         """Authenticate against mesca-prod /login/v2 and extract device credentials."""
         self._devices = {}
-        device_token = self._normalize_device_token(self._device_token)
-        if not device_token:
-            _LOGGER.warning("Canadian /login/v2 requires a valid device token")
-            return False
+        self._last_error = None
+        self._last_status_code = None
 
-        body = {
+        normalized_token: str | None = None
+        if _has_raw_device_token(self._device_token):
+            normalized_token = self._normalize_device_token(self._device_token)
+            if not normalized_token:
+                self._last_error = CanadaLoginError.INVALID_DEVICE_TOKEN
+                _LOGGER.warning(
+                    "Canadian /login/v2 failed: reason=%s app_version=%s",
+                    self._last_error.value,
+                    self._app_version.value,
+                )
+                return False
+
+        has_token = normalized_token is not None
+        body: dict[str, str] = {
             "username": self._username,
             "password": self._password,
-            "appVersion": CANADA_V2_APP_VERSION,
-            "deviceToken": device_token,
+            "appVersion": self._app_version.value,
         }
+        if has_token:
+            body["deviceToken"] = normalized_token
+
+        headers = (
+            CANADA_V2_LEGACY_HEADERS
+            if self._app_version == CanadaAppVersion.V2_2_0
+            else CANADA_V2_APP_HEADERS
+        )
 
         try:
             resp = requests.post(
                 f"{CANADA_BASE_URL}/login/v2",
-                headers=CANADA_V2_HEADERS,
+                headers=headers,
                 data=json.dumps(body, separators=(",", ":")),
                 timeout=CANADA_CLOUD_TIMEOUT,
                 allow_redirects=False,
             )
-        except Exception as ex:
-            _LOGGER.warning("Canadian /login/v2 error: %s", ex)
+        except (requests.exceptions.RequestException, OSError) as ex:
+            self._last_error = CanadaLoginError.CANNOT_CONNECT
+            _LOGGER.warning(
+                "Canadian /login/v2 failed: reason=%s app_version=%s "
+                "has_device_token=%s error=%s",
+                self._last_error.value,
+                self._app_version.value,
+                has_token,
+                ex,
+            )
+            return False
+
+        self._last_status_code = resp.status_code
+
+        if 300 <= resp.status_code < 400:
+            self._last_error = CanadaLoginError.CANNOT_CONNECT
+            _LOGGER.warning(
+                "Canadian /login/v2 failed: reason=%s status=%s app_version=%s "
+                "has_device_token=%s (unexpected redirect)",
+                self._last_error.value,
+                resp.status_code,
+                self._app_version.value,
+                has_token,
+            )
             return False
 
         if not resp.ok:
             # Do not log response body in case credentials/deviceToken are echoed.
-            _LOGGER.warning("Canadian /login/v2 failed: HTTP %s", resp.status_code)
+            self._last_error = (
+                CanadaLoginError.INVALID_AUTH
+                if resp.status_code in (401, 403)
+                else CanadaLoginError.SERVER_REJECTED
+            )
+            _LOGGER.warning(
+                "Canadian /login/v2 failed: reason=%s status=%s app_version=%s "
+                "has_device_token=%s",
+                self._last_error.value,
+                resp.status_code,
+                self._app_version.value,
+                has_token,
+            )
             return False
 
         parsed_ok, payload, device_redacted = self._parse_response_json(resp.text)
         if not parsed_ok:
+            self._last_error = CanadaLoginError.INVALID_RESPONSE
             _LOGGER.warning(
-                "Canadian /login/v2 parse error (status=%s, type=%s, "
-                "bytes=%d, sha256=%s, device_redacted=%s)",
+                "Canadian /login/v2 parse error: reason=%s status=%s type=%s "
+                "bytes=%d sha256=%s device_redacted=%s app_version=%s "
+                "has_device_token=%s",
+                self._last_error.value,
                 resp.status_code,
                 resp.headers.get("Content-Type", ""),
                 len(resp.content),
                 hashlib.sha256(resp.content).hexdigest(),
                 device_redacted,
+                self._app_version.value,
+                has_token,
             )
             return False
 
         if not isinstance(payload, (list, dict)):
+            self._last_error = CanadaLoginError.INVALID_RESPONSE
             _LOGGER.warning(
-                "Canadian /login/v2 returned unexpected JSON type: %s",
+                "Canadian /login/v2 returned unexpected JSON type: reason=%s "
+                "type=%s app_version=%s has_device_token=%s",
+                self._last_error.value,
                 type(payload).__name__,
+                self._app_version.value,
+                has_token,
             )
             return False
 
-        self._devices = self._extract_v2_devices(payload)
-        if not self._devices:
-            _LOGGER.warning("Canadian /login/v2 returned no devices")
+        devices = self._extract_v2_devices(payload)
+        if not devices or not any(
+            d.get("password") and d.get("cryptoSerial") for d in devices.values()
+        ):
+            self._last_error = CanadaLoginError.NO_DEVICES
+            _LOGGER.warning(
+                "Canadian /login/v2 failed: reason=%s status=%s app_version=%s "
+                "has_device_token=%s devices_found=%d",
+                self._last_error.value,
+                resp.status_code,
+                self._app_version.value,
+                has_token,
+                len(devices),
+            )
             return False
 
-        _LOGGER.info("Canadian /login/v2 successful (%d devices)", len(self._devices))
+        self._devices = devices
+        _LOGGER.info(
+            "Canadian /login/v2 successful (%d devices, app_version=%s, "
+            "has_device_token=%s)",
+            len(self._devices),
+            self._app_version.value,
+            has_token,
+        )
         return True
 
     @staticmethod
